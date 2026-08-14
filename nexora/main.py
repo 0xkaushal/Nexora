@@ -50,7 +50,9 @@ def run(task: str) -> None:
 
     console.print("\n[dim]Running agent...[/dim]\n")
 
-    final_state: AgentState = graph.invoke(initial_state)  # type: ignore[arg-type]
+    # LangGraph returns a plain dict — deserialise back into AgentState
+    raw = graph.invoke(initial_state)  # type: ignore[arg-type]
+    final_state = AgentState.model_validate(raw)
 
     # ---- Print plan ----
     console.print(Rule("[bold green]Plan[/bold green]"))
