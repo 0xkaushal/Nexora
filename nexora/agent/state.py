@@ -91,6 +91,11 @@ class AgentState(BaseModel):
     observations: list[Observation] = Field(default_factory=list)
     hypotheses: list[Hypothesis] = Field(default_factory=list)
 
+    # --- Tool events (Phase 2) ---
+    # Every real tool call produces a ToolEvent stored here.
+    # In Phase 4 these will be forwarded to the tracing system.
+    tool_events: list[dict] = Field(default_factory=list)
+
     # --- LLM message thread (managed by LangGraph) ---
     messages: Annotated[list[BaseMessage], add_messages] = Field(default_factory=list)
 

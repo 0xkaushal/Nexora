@@ -1,7 +1,7 @@
 """
 nexora.agent.runtime
 --------------------
-The LangGraph agent graph for Phase 1.
+The LangGraph agent graph — Phase 2.
 
 Graph topology:
     START
@@ -10,28 +10,35 @@ Graph topology:
       ↓
     think         (Reasoner — reason about current step)
       ↓
-    act           (Executor — placeholder until Phase 2 tools)
+    act           (Executor — calls REAL tools via LLM function-calling)
       ↓
     observe       (Observer — record what happened)
       ↓
     should_continue?
-        ├─ next_step  → think  (more steps to do)
-        ├─ replan     → plan   (something went wrong, replan)
-        └─ end        → END    (all steps done or failed)
+        ├─ think     → next step
+        ├─ plan      → replan (on errors, max 3x)
+        ├─ finalise  → all steps done
+        └─ __end__   → failed
+
+Phase 2 change: act_node now uses LLM function-calling to select and
+execute real tools from the ToolRegistry instead of hallucinating.
 """
 
 from __future__ import annotations
 
+import json
 import logging
 from functools import partial
 from typing import Literal
 
 from langchain_core.language_models import BaseChatModel
-from langchain_core.messages import HumanMessage, SystemMessage, AIMessage
+from langchain_core.messages import HumanMessage, SystemMessage, AIMessage, ToolMessage
 from langgraph.graph import StateGraph, START, END
 
 from nexora.agent.state import AgentState, AgentStatus, ActionRecord, Observation
 from nexora.agent.planner import planner_node
+from nexora.tools.registry import ToolRegistry
+from nexora.tools.executor import ToolExecutor
 
 logger = logging.getLogger(__name__)
 
@@ -43,9 +50,12 @@ THINK_SYSTEM_PROMPT = """\
 You are an autonomous software-engineering agent called Nexora.
 
 You are working through a plan step by step.
-For the current step, reason carefully about what needs to be done.
-Explain your reasoning clearly and concisely.
-Do NOT perform any action yet — only think.
+For the current step, reason carefully about:
+1. What this step requires.
+2. Which tool would be most useful (if any).
+3. What input to provide to the tool.
+
+Be concise. Do not take action yet — only reason.
 """
 
 
@@ -57,17 +67,15 @@ def think_node(state: AgentState, llm: BaseChatModel) -> dict:
 
     logger.info("Think: step %d — %s", step.index, step.description)
 
+    recent_obs = "\n".join(f"- {o.content}" for o in state.observations[-3:]) or "None yet."
+
     messages = [
         SystemMessage(content=THINK_SYSTEM_PROMPT),
         HumanMessage(
             content=(
                 f"Task: {state.task}\n\n"
                 f"Current step ({step.index + 1}/{len(state.plan)}): {step.description}\n\n"
-                f"Previous observations:\n"
-                + (
-                    "\n".join(f"- {o.content}" for o in state.observations[-3:])
-                    or "None yet."
-                )
+                f"Recent observations:\n{recent_obs}"
             )
         ),
     ]
@@ -85,16 +93,33 @@ def think_node(state: AgentState, llm: BaseChatModel) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# Node: act
+# Node: act  (Phase 2 — real tool dispatch)
 # ---------------------------------------------------------------------------
 
+ACT_SYSTEM_PROMPT = """\
+You are Nexora, an autonomous software-engineering agent.
 
-def act_node(state: AgentState, llm: BaseChatModel) -> dict:
+You have access to a set of tools. For the current step, choose the most
+appropriate tool and call it with the correct arguments.
+
+Rules:
+- Call exactly ONE tool per step.
+- If no tool is needed (pure reasoning step), call the tool `run_command`
+  with command="echo done" to record a no-op.
+- Never fabricate tool outputs — always use real tool calls.
+"""
+
+
+def act_node(state: AgentState, llm: BaseChatModel, executor: ToolExecutor) -> dict:
     """
-    Execute the current step.
+    Execute the current step using real tool dispatch.
 
-    Phase 1: no real tools exist yet. The LLM produces a textual
-    action description. Phase 2 will replace this with real tool dispatch.
+    Flow:
+    1. Bind tools to the LLM (OpenAI function-calling format).
+    2. LLM selects a tool and provides arguments.
+    3. ToolExecutor runs the tool and returns a ToolEvent.
+    4. ToolEvent output is fed back to the LLM for acknowledgement.
+    5. ActionRecord and ToolEvent stored on state.
     """
     step = state.current_step
     if step is None:
@@ -102,46 +127,89 @@ def act_node(state: AgentState, llm: BaseChatModel) -> dict:
 
     logger.info("Act: executing step %d", step.index)
 
-    # Use the last hypothesis as the reasoning context
     reasoning = (
         state.hypotheses[-1].content
         if state.hypotheses
         else "No prior reasoning."
     )
 
+    # --- Step 1: bind tools to LLM ---
+    tools_schema = executor.registry.openai_schemas()
+    llm_with_tools = llm.bind_tools(tools_schema)  # type: ignore[attr-defined]
+
     messages = [
-        SystemMessage(
-            content=(
-                "You are Nexora, an autonomous agent. "
-                "Based on your reasoning, describe what action you would take "
-                "for this step. Be specific and concrete. "
-                "In Phase 1 there are no real tools — describe what you would do."
-            )
-        ),
+        SystemMessage(content=ACT_SYSTEM_PROMPT),
         HumanMessage(
             content=(
+                f"Task: {state.task}\n\n"
                 f"Step: {step.description}\n\n"
                 f"Reasoning: {reasoning}"
             )
         ),
     ]
 
-    response: AIMessage = llm.invoke(messages)
-    action_output = response.content.strip()
+    # --- Step 2: LLM picks a tool ---
+    response: AIMessage = llm_with_tools.invoke(messages)
 
-    action = ActionRecord(
-        step_index=step.index,
-        action_type="reasoning",
-        input=step.description,
-        output=action_output,
-        success=True,
-    )
+    new_tool_events = list(state.tool_events)
+    new_actions = list(state.actions)
+    new_messages = list(messages) + [response]
 
-    logger.info("Act: step %d completed", step.index)
+    tool_output = ""
+
+    if response.tool_calls:
+        for tool_call in response.tool_calls:
+            tool_name = tool_call["name"]
+            tool_args = tool_call["args"]
+            tool_call_id = tool_call.get("id", tool_name)
+
+            logger.info("Act: LLM selected tool '%s'", tool_name)
+
+            # --- Step 3: execute the tool ---
+            event = executor.run(tool_name, tool_args)
+            new_tool_events.append(event.model_dump())
+
+            tool_output = event.output if event.success else f"[ERROR] {event.error}"
+
+            # Feed tool result back into message thread
+            new_messages.append(
+                ToolMessage(content=tool_output, tool_call_id=tool_call_id)
+            )
+
+            # Record action
+            action = ActionRecord(
+                step_index=step.index,
+                action_type="tool_call",
+                input=json.dumps(tool_args),
+                output=tool_output,
+                success=event.success,
+                error=event.error,
+            )
+            new_actions.append(action)
+
+            logger.info(
+                "Act: tool '%s' %s in %.1fms",
+                tool_name,
+                "OK" if event.success else "FAIL",
+                event.duration_ms,
+            )
+    else:
+        # LLM chose not to call a tool — treat response text as the output
+        tool_output = response.content.strip()
+        logger.info("Act: no tool call made — using LLM response as output")
+        action = ActionRecord(
+            step_index=step.index,
+            action_type="reasoning",
+            input=step.description,
+            output=tool_output,
+            success=True,
+        )
+        new_actions.append(action)
 
     return {
-        "actions": state.actions + [action],
-        "messages": messages + [response],
+        "actions": new_actions,
+        "tool_events": new_tool_events,
+        "messages": new_messages,
     }
 
 
@@ -153,31 +221,26 @@ def act_node(state: AgentState, llm: BaseChatModel) -> dict:
 def observe_node(state: AgentState) -> dict:
     """
     Record an observation from the last action and advance the plan.
-
-    Phase 1: the observation is derived from the action output (no real
-    environment yet). Phase 3 will wire in the real environment.
     """
     step = state.current_step
     if step is None:
         return {}
 
-    last_action = (
-        state.actions[-1]
-        if state.actions and state.actions[-1].step_index == step.index
-        else None
+    last_action = next(
+        (a for a in reversed(state.actions) if a.step_index == step.index),
+        None,
     )
 
     obs_content = (
-        last_action.output if last_action else f"Step {step.index} completed (no output)."
+        last_action.output if last_action else f"Step {step.index} completed."
     )
 
     observation = Observation(
         step_index=step.index,
         content=obs_content,
-        source="agent_output",
+        source="tool" if (last_action and last_action.action_type == "tool_call") else "agent_output",
     )
 
-    # Advance the plan pointer
     updated_plan = list(state.plan)
     updated_plan[step.index] = step.model_copy(update={"done": True})
 
@@ -200,18 +263,20 @@ def finalise_node(state: AgentState, llm: BaseChatModel) -> dict:
     logger.info("Finalise: synthesising result")
 
     obs_summary = "\n".join(
-        f"Step {o.step_index + 1}: {o.content}" for o in state.observations
+        f"Step {o.step_index + 1} [{o.source}]: {o.content[:500]}"
+        for o in state.observations
     )
 
     messages = [
         SystemMessage(
             content=(
-                "You are Nexora. You have completed all steps of a task. "
-                "Write a concise summary of what was done and the final result."
+                "You are Nexora. You have completed all steps of a task using real tools. "
+                "Write a concise summary of what was actually done and what was found. "
+                "Base your summary only on the real tool outputs provided."
             )
         ),
         HumanMessage(
-            content=f"Task: {state.task}\n\nStep outcomes:\n{obs_summary}"
+            content=f"Task: {state.task}\n\nActual step outputs:\n{obs_summary}"
         ),
     ]
 
@@ -230,8 +295,6 @@ def finalise_node(state: AgentState, llm: BaseChatModel) -> dict:
 
 
 def route(state: AgentState) -> Literal["think", "finalise", "plan", "__end__"]:
-    """Decide what to do after observe."""
-
     if state.status == AgentStatus.FAILED:
         logger.warning("Route: status FAILED — ending")
         return "__end__"
@@ -252,7 +315,6 @@ def route(state: AgentState) -> Literal["think", "finalise", "plan", "__end__"]:
 
 
 def route_after_plan(state: AgentState) -> Literal["think", "__end__"]:
-    """After planning, go to think or end on failure."""
     if state.status == AgentStatus.FAILED:
         return "__end__"
     return "think"
@@ -263,29 +325,31 @@ def route_after_plan(state: AgentState) -> Literal["think", "__end__"]:
 # ---------------------------------------------------------------------------
 
 
-def build_graph(llm: BaseChatModel) -> StateGraph:
+def build_graph(llm: BaseChatModel, registry: ToolRegistry | None = None) -> StateGraph:
     """
-    Construct and compile the Nexora Phase 1 agent graph.
+    Construct and compile the Nexora Phase 2 agent graph.
 
-    All nodes that need the LLM receive it via functools.partial so the
-    graph builder remains a pure function — easy to test and swap models.
+    registry defaults to ToolRegistry.default() (all 7 core tools).
+    Pass a custom registry in tests to inject mock tools.
     """
-    graph = StateGraph(AgentState)
+    if registry is None:
+        registry = ToolRegistry.default()
 
-    # Bind LLM to nodes that need it
+    executor = ToolExecutor(registry)
+
     _plan = partial(planner_node, llm=llm)
     _think = partial(think_node, llm=llm)
-    _act = partial(act_node, llm=llm)
+    _act = partial(act_node, llm=llm, executor=executor)
     _finalise = partial(finalise_node, llm=llm)
 
-    # Register nodes
+    graph = StateGraph(AgentState)
+
     graph.add_node("plan", _plan)
     graph.add_node("think", _think)
     graph.add_node("act", _act)
     graph.add_node("observe", observe_node)
     graph.add_node("finalise", _finalise)
 
-    # Edges
     graph.add_edge(START, "plan")
     graph.add_conditional_edges("plan", route_after_plan)
     graph.add_edge("think", "act")
