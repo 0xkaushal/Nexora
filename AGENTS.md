@@ -1,14 +1,14 @@
 # AGENTS.md
 
-## Project: NEXORA
+## Project: Nexora
 
-NEXORA is a research-oriented autonomous agent runtime designed to investigate **self-improving agents**.
+Nexora is a research-oriented autonomous agent runtime designed to investigate **self-improving agents**.
 
 The core hypothesis is:
 
 > An agent should improve its future behavior based on objectively evaluated past experience.
 
-NEXORA is not merely an LLM wrapper, chatbot, RAG system, or memory system.
+Nexora is not merely an LLM wrapper, chatbot, RAG system, or memory system.
 
 The long-term goal is to build an agent that can:
 
@@ -1045,7 +1045,7 @@ Everything else depends on this foundation.
 
 # 30. North Star
 
-The ultimate NEXORA loop is:
+The ultimate Nexora loop is:
 
 ```text
               ┌─────────────────────┐
@@ -1081,4 +1081,76 @@ The ultimate NEXORA loop is:
 
 The ultimate success criterion is simple:
 
-> **NEXORA should become demonstrably better at solving tasks because of what it experienced previously.**
+> **Nexora should become demonstrably better at solving tasks because of what it experienced previously.**
+
+---
+
+# 31. Voice Capabilities (Planned)
+
+Nexora is designed to eventually support voice as a first-class interaction modality.
+
+This means the agent should be able to:
+
+* receive tasks via spoken language (speech-to-text)
+* respond with synthesized speech (text-to-speech)
+* operate in voice-driven environments without requiring a keyboard or screen
+
+## Design Constraints
+
+Voice must not change the core agent loop.
+
+The learning loop remains:
+
+```text
+Task → Plan → Act → Observe → Evaluate → Learn
+```
+
+Voice is an input/output layer on top of the existing runtime, not a replacement for it.
+
+## Planned Integration Points
+
+```text
+Voice Input
+    ↓
+Speech-to-Text (STT)
+    ↓
+Task / Instruction Text
+    ↓
+Agent Runtime (unchanged)
+    ↓
+Result Text
+    ↓
+Text-to-Speech (TTS)
+    ↓
+Voice Output
+```
+
+## Architecture Principles for Voice
+
+* The STT and TTS components must be swappable modules behind a clean interface.
+* The agent runtime must never depend directly on a specific voice provider.
+* Voice sessions must still produce episodes and be traceable like any other interaction.
+* Latency must be tracked as a metric — voice interactions are latency-sensitive.
+* Multi-language support should be considered from the start given Nexora's Indic language potential (Sarvam AI integration is a candidate).
+
+## What NOT to Do
+
+* Do not build voice before the core runtime is stable.
+* Do not couple the LangGraph graph to voice I/O.
+* Do not skip episode recording for voice sessions.
+
+## Development Order
+
+Voice capabilities come after Phase 6 (Reward) at the earliest.
+
+Suggested insertion point:
+
+```text
+Phase 6   Reward
+    ↓
+Phase 6.5 Voice I/O Layer (optional, non-blocking)
+    ↓
+Phase 7   Experience Memory
+```
+
+This ensures the agent is reliable before voice is layered on.
