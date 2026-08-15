@@ -28,12 +28,15 @@ console = Console()
 
 
 def setup_logging() -> None:
-    level = os.getenv("LOG_LEVEL", "INFO").upper()
+    level = os.getenv("LOG_LEVEL", "WARNING").upper()
     logging.basicConfig(
         level=level,
         format="%(asctime)s | %(levelname)-8s | %(name)s | %(message)s",
         datefmt="%H:%M:%S",
     )
+    # Suppress noisy third-party loggers
+    for noisy in ("httpx", "httpx2", "httpcore", "openai", "langsmith"):
+        logging.getLogger(noisy).setLevel(logging.WARNING)
 
 
 def _print_final(final_state: object) -> None:

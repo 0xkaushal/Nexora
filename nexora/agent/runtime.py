@@ -35,6 +35,7 @@ from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import HumanMessage, SystemMessage, AIMessage, ToolMessage
 from langgraph.graph import StateGraph, START, END
 from langgraph.types import interrupt
+from rich.console import Console
 
 from nexora.agent.state import AgentState, AgentStatus, ActionRecord, Observation
 from nexora.agent.planner import planner_node
@@ -42,6 +43,7 @@ from nexora.tools.registry import ToolRegistry
 from nexora.tools.executor import ToolExecutor
 
 logger = logging.getLogger(__name__)
+_console = Console()
 
 # ---------------------------------------------------------------------------
 # Node: think
@@ -68,6 +70,7 @@ def think_node(state: AgentState, llm: BaseChatModel) -> dict:
         return {"status": AgentStatus.COMPLETED}
 
     logger.info("Think: step %d — %s", step.index, step.description)
+    _console.print(f"  [dim]→ Step {step.index + 1}:[/dim] {step.description}")
 
     recent_obs = "\n".join(f"- {o.content}" for o in state.observations[-3:]) or "None yet."
 
@@ -199,6 +202,8 @@ def act_node(state: AgentState, llm: BaseChatModel, executor: ToolExecutor) -> d
                 "OK" if event.success else "FAIL",
                 event.duration_ms,
             )
+            status_icon = "[green]✓[/green]" if event.success else "[red]✗[/red]"
+            _console.print(f"    {status_icon} [bold]{tool_name}[/bold] ({event.duration_ms:.0f}ms)")
     else:
         # LLM chose not to call a tool — treat response text as the output
         tool_output = response.content.strip()
@@ -345,9 +350,18 @@ def route(state: AgentState) -> Literal["think", "finalise", "plan", "__end__"]:
         logger.info("Route: plan complete — finalising")
         return "finalise"
 
+    # Only replan if there are errors AND we haven't hit the replan limit.
+    # Errors are cleared by planner_node on each fresh plan, so lingering
+    # errors here mean this plan produced them.
     if state.errors and state.replan_count < state.max_replans:
         logger.info("Route: errors detected — replanning (%d/%d)", state.replan_count + 1, state.max_replans)
+        _console.print(f"  [yellow]⚠ Replanning ({state.replan_count + 1}/{state.max_replans})[/yellow]")
         return "plan"
+
+    if state.errors and state.replan_count >= state.max_replans:
+        logger.warning("Route: max replans reached — ending")
+        _console.print("  [red]✗ Max replans reached. Giving up.[/red]")
+        return "finalise"
 
     if state.current_step is not None:
         logger.info("Route: next step %d", state.current_step_index)

@@ -14,10 +14,12 @@ import logging
 
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_core.language_models import BaseChatModel
+from rich.console import Console
 
 from nexora.agent.state import AgentState, AgentStatus, PlanStep
 
 logger = logging.getLogger(__name__)
+_console = Console()
 
 # ---------------------------------------------------------------------------
 # Prompt
@@ -85,12 +87,17 @@ def planner_node(state: AgentState, llm: BaseChatModel) -> dict:
         ]
 
         logger.info("Planner: produced %d steps", len(plan))
+        _console.print(f"\n[bold blue]Replanning...[/bold blue] ({len(plan)} steps)\n" if state.replan_count > 0 else "")
 
         return {
             "plan": plan,
             "current_step_index": 0,
             "status": AgentStatus.RUNNING,
             "messages": messages + [response],
+            # Clear errors from the previous plan so they don't immediately
+            # trigger another replan cycle on the fresh plan.
+            "errors": [],
+            "replan_count": state.replan_count + (1 if state.replan_count > 0 or state.errors else 0),
         }
 
     except Exception as exc:
