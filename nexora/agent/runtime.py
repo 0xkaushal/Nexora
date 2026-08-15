@@ -51,11 +51,12 @@ You are an autonomous software-engineering agent called Nexora.
 
 You are working through a plan step by step.
 For the current step, reason carefully about:
-1. What this step requires.
-2. Which tool would be most useful (if any).
-3. What input to provide to the tool.
+1. What this step requires to be considered complete.
+2. Which specific tool would accomplish it (read_file, write_file, run_command, run_tests, search_code, git_diff, git_status).
+3. What exact arguments to pass to the tool.
 
-Be concise. Do not take action yet — only reason.
+Be specific about the tool and arguments. Do not be vague.
+Do not take action yet — only reason.
 """
 
 
@@ -104,8 +105,12 @@ appropriate tool and call it with the correct arguments.
 
 Rules:
 - Call exactly ONE tool per step.
-- If no tool is needed (pure reasoning step), call the tool `run_command`
-  with command="echo done" to record a no-op.
+- Choose the tool that directly accomplishes the step goal.
+- If the step requires writing or modifying a file, you MUST use write_file.
+- If the step requires running tests, you MUST use run_tests or run_command.
+- If the step requires reading a file, you MUST use read_file.
+- NEVER use echo or run_command as a substitute for a real action.
+- NEVER skip a step — every step must produce meaningful output.
 - Never fabricate tool outputs — always use real tool calls.
 """
 
@@ -221,6 +226,9 @@ def act_node(state: AgentState, llm: BaseChatModel, executor: ToolExecutor) -> d
 def observe_node(state: AgentState) -> dict:
     """
     Record an observation from the last action and advance the plan.
+
+    If the last action was a no-op (echo done) or failed, record an error
+    so the router can decide whether to replan.
     """
     step = state.current_step
     if step is None:
@@ -234,6 +242,26 @@ def observe_node(state: AgentState) -> dict:
     obs_content = (
         last_action.output if last_action else f"Step {step.index} completed."
     )
+
+    # Detect no-op: agent called echo done instead of doing real work
+    is_noop = (
+        last_action is not None
+        and last_action.action_type == "tool_call"
+        and last_action.input is not None
+        and "echo done" in last_action.input
+    )
+
+    new_errors = list(state.errors)
+    if is_noop:
+        msg = f"Step {step.index} ({step.description}): agent performed a no-op instead of real action."
+        logger.warning("Observe: %s", msg)
+        new_errors.append(msg)
+        obs_content = f"[NO-OP] {msg}"
+
+    elif last_action and not last_action.success:
+        msg = f"Step {step.index} ({step.description}): tool failed — {last_action.error}"
+        logger.warning("Observe: %s", msg)
+        new_errors.append(msg)
 
     observation = Observation(
         step_index=step.index,
@@ -250,6 +278,7 @@ def observe_node(state: AgentState) -> dict:
         "observations": state.observations + [observation],
         "plan": updated_plan,
         "current_step_index": state.current_step_index + 1,
+        "errors": new_errors,
     }
 
 
@@ -263,20 +292,32 @@ def finalise_node(state: AgentState, llm: BaseChatModel) -> dict:
     logger.info("Finalise: synthesising result")
 
     obs_summary = "\n".join(
-        f"Step {o.step_index + 1} [{o.source}]: {o.content[:500]}"
+        f"Step {o.step_index + 1} [{o.source}]: {o.content[:2000]}"
         for o in state.observations
     )
+
+    errors_summary = ""
+    if state.errors:
+        errors_summary = "\n\nProblems encountered:\n" + "\n".join(
+            f"- {e}" for e in state.errors
+        )
 
     messages = [
         SystemMessage(
             content=(
                 "You are Nexora. You have completed all steps of a task using real tools. "
-                "Write a concise summary of what was actually done and what was found. "
-                "Base your summary only on the real tool outputs provided."
+                "Write a concise, honest summary of what was ACTUALLY done based solely on "
+                "the real tool outputs below. "
+                "If a step failed or produced no meaningful output, say so explicitly. "
+                "Do NOT invent results that did not happen."
             )
         ),
         HumanMessage(
-            content=f"Task: {state.task}\n\nActual step outputs:\n{obs_summary}"
+            content=(
+                f"Task: {state.task}\n\n"
+                f"Actual step outputs:\n{obs_summary}"
+                f"{errors_summary}"
+            )
         ),
     ]
 
