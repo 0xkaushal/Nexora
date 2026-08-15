@@ -1,7 +1,7 @@
 """
 nexora/main.py
 --------------
-CLI entry point for Nexora Phase 1.
+CLI entry point for Nexora.
 
 Usage:
     python -m nexora.main "Fix the failing authentication test"
@@ -14,12 +14,13 @@ import argparse
 import logging
 import os
 import sys
+import uuid
 
 from dotenv import load_dotenv
 from rich.console import Console
 from rich.panel import Panel
 from rich.rule import Rule
-from rich.text import Text
+from rich.prompt import Confirm
 
 load_dotenv()
 
@@ -35,39 +36,23 @@ def setup_logging() -> None:
     )
 
 
-def run(task: str) -> None:
-    from nexora.agent.llm import build_llm
-    from nexora.agent.runtime import build_graph
+def _print_final(final_state: object) -> None:
     from nexora.agent.state import AgentState, AgentStatus
 
-    console.print(Rule("[bold blue]Nexora Agent — Phase 1[/bold blue]"))
-    console.print(Panel(f"[bold]{task}[/bold]", title="Task", border_style="blue"))
+    if not isinstance(final_state, AgentState):
+        return
 
-    llm = build_llm()
-    graph = build_graph(llm)
-
-    initial_state = AgentState(task=task)
-
-    console.print("\n[dim]Running agent...[/dim]\n")
-
-    # LangGraph returns a plain dict — deserialise back into AgentState
-    raw = graph.invoke(initial_state)  # type: ignore[arg-type]
-    final_state = AgentState.model_validate(raw)
-
-    # ---- Print plan ----
     console.print(Rule("[bold green]Plan[/bold green]"))
     for step in final_state.plan:
         mark = "[green]✓[/green]" if step.done else "[yellow]○[/yellow]"
         console.print(f"  {mark} [{step.index + 1}] {step.description}")
 
-    # ---- Print result ----
     console.print(Rule("[bold green]Result[/bold green]"))
     if final_state.result:
         console.print(Panel(final_state.result, border_style="green"))
     else:
         console.print("[red]No result produced.[/red]")
 
-    # ---- Status ----
     status_color = "green" if final_state.status == AgentStatus.COMPLETED else "red"
     console.print(
         f"\nStatus: [{status_color}]{final_state.status.value.upper()}[/{status_color}]"
@@ -79,12 +64,74 @@ def run(task: str) -> None:
             console.print(f"  [red]• {err}[/red]")
 
 
+def run(task: str) -> None:
+    from langgraph.checkpoint.memory import MemorySaver
+    from langgraph.types import Command
+
+    from nexora.agent.llm import build_llm
+    from nexora.agent.runtime import build_graph
+    from nexora.agent.state import AgentState, AgentStatus
+
+    console.print(Rule("[bold blue]Nexora Agent[/bold blue]"))
+    console.print(Panel(f"[bold]{task}[/bold]", title="Task", border_style="blue"))
+
+    llm = build_llm()
+    checkpointer = MemorySaver()
+    graph = build_graph(llm, checkpointer=checkpointer)
+
+    # Each run gets a unique thread so the checkpointer keeps state between
+    # interrupt → resume cycles.
+    thread_id = str(uuid.uuid4())
+    config = {"configurable": {"thread_id": thread_id}}
+
+    initial_state = AgentState(task=task)
+
+    console.print("\n[dim]Running agent...[/dim]\n")
+
+    # --- Run loop: handles interrupts for human approval ---
+    result = graph.invoke(initial_state, config=config)  # type: ignore[arg-type]
+
+    while True:
+        # Check if we are interrupted (LangGraph surfaces this via __interrupt__)
+        interrupts = result.get("__interrupt__", [])
+        if not interrupts:
+            break
+
+        # There is a pending interrupt — show it to the user
+        interrupt_data = interrupts[0].value  # dict with message, path, content_length
+
+        console.print(Rule("[bold yellow]Approval Required[/bold yellow]"))
+        console.print(Panel(
+            interrupt_data.get("message", "Agent wants to write a file."),
+            title="[yellow]Write File Request[/yellow]",
+            border_style="yellow",
+        ))
+
+        approved = Confirm.ask("[bold]Approve this file write?[/bold]")
+        decision = "yes" if approved else "no"
+
+        if not approved:
+            console.print("[red]Rejected. Agent will replan.[/red]\n")
+        else:
+            console.print("[green]Approved. Continuing...[/green]\n")
+
+        # Resume the graph with the user's decision
+        result = graph.invoke(
+            Command(resume=decision),
+            config=config,
+        )
+
+    # --- Done: deserialise and print ---
+    final_state = AgentState.model_validate(result)
+    _print_final(final_state)
+
+
 def main() -> None:
     setup_logging()
 
     parser = argparse.ArgumentParser(
         prog="nexora",
-        description="Nexora autonomous agent — Phase 1",
+        description="Nexora autonomous agent",
     )
     parser.add_argument(
         "task",

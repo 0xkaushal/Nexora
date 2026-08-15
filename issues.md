@@ -2,6 +2,43 @@
 
 ---
 
+## Feature: Human-in-the-loop approval before file writes
+
+**Status:** Implemented  
+**Files:** `nexora/agent/runtime.py`, `nexora/agent/state.py`, `nexora/main.py`
+
+### What was added
+
+Before the agent executes any `write_file` call, it now pauses and asks the user
+for confirmation using LangGraph's `interrupt()` mechanism.
+
+### How it works
+
+1. A new `approve_node` runs between `think` and `act` on every step.
+2. The node probes the LLM (with tools bound) to predict what tool it will call.
+3. If `write_file` is detected, `interrupt()` is called — LangGraph pauses the graph.
+4. `main.py` catches the interrupt, shows the file path and a content preview to
+   the user, and asks: **"Approve this file write?"**
+5. The user types `y` or `n`.
+6. The graph resumes via `Command(resume=decision)`.
+7. If rejected, an error is recorded and the agent replans. If approved, `act_node`
+   runs as normal and writes the file.
+
+### Graph topology change
+
+```
+Before:  think → act → observe
+After:   think → approve → act → observe
+                    ↑
+              interrupt() here if write_file detected
+```
+
+### State change
+
+`AgentState.pending_approval` field added to carry approval metadata between nodes.
+
+---
+
 ## Issue 1: Agent performs no-op tool calls instead of real actions
 
 **Status:** Fixed  

@@ -34,6 +34,7 @@ from typing import Literal
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import HumanMessage, SystemMessage, AIMessage, ToolMessage
 from langgraph.graph import StateGraph, START, END
+from langgraph.types import interrupt
 
 from nexora.agent.state import AgentState, AgentStatus, ActionRecord, Observation
 from nexora.agent.planner import planner_node
@@ -362,16 +363,125 @@ def route_after_plan(state: AgentState) -> Literal["think", "__end__"]:
 
 
 # ---------------------------------------------------------------------------
+# Node: approve  (Human-in-the-loop — runs before act)
+# ---------------------------------------------------------------------------
+
+
+def approve_node(state: AgentState, llm: BaseChatModel, executor: ToolExecutor) -> dict:
+    """
+    Before executing a step, check if it will call write_file.
+    If so, ask the LLM to predict the tool call, show the user what will be
+    written, and pause via LangGraph interrupt() until the user approves or
+    rejects.
+
+    If the user rejects, the step is marked as a no-op error and the agent
+    will replan.
+    """
+    step = state.current_step
+    if step is None:
+        return {}
+
+    reasoning = (
+        state.hypotheses[-1].content
+        if state.hypotheses
+        else "No prior reasoning."
+    )
+
+    # Ask the LLM (with tools bound) what it would do for this step
+    tools_schema = executor.registry.openai_schemas()
+    llm_with_tools = llm.bind_tools(tools_schema)  # type: ignore[attr-defined]
+
+    probe_messages = [
+        SystemMessage(content=ACT_SYSTEM_PROMPT),
+        HumanMessage(
+            content=(
+                f"Task: {state.task}\n\n"
+                f"Step: {step.description}\n\n"
+                f"Reasoning: {reasoning}\n\n"
+                "Which tool will you call and with what arguments? "
+                "Make the tool call now."
+            )
+        ),
+    ]
+
+    probe_response: AIMessage = llm_with_tools.invoke(probe_messages)
+
+    # Check if write_file is among the planned tool calls
+    write_calls = [
+        tc for tc in (probe_response.tool_calls or [])
+        if tc["name"] == "write_file"
+    ]
+
+    if not write_calls:
+        # No file write planned — store the probe response so act_node can reuse it
+        return {"pending_approval": None}
+
+    # There is a write_file call — interrupt and ask the user
+    write_call = write_calls[0]
+    path = write_call["args"].get("path", "(unknown path)")
+    content = write_call["args"].get("content", "")
+
+    preview = content[:1000] + ("\n... [truncated]" if len(content) > 1000 else "")
+
+    decision = interrupt({
+        "message": (
+            f"The agent wants to write to: {path}\n\n"
+            f"--- Preview ---\n{preview}\n--- End Preview ---\n\n"
+            "Approve? (yes/no)"
+        ),
+        "path": path,
+        "content_length": len(content),
+    })
+
+    if str(decision).strip().lower() not in ("yes", "y"):
+        logger.warning("Approve: user rejected write to '%s'", path)
+        error_msg = f"User rejected write to '{path}' at step {step.index}."
+        return {
+            "pending_approval": None,
+            "errors": state.errors + [error_msg],
+        }
+
+    logger.info("Approve: user approved write to '%s'", path)
+    return {"pending_approval": None}
+
+
+def route_after_approve(state: AgentState) -> Literal["act", "observe"]:
+    """
+    After approve_node: if the user rejected (an error was just added for this
+    step), skip act and go straight to observe so the plan advances.
+    """
+    step = state.current_step
+    if step is None:
+        return "act"
+
+    # Check if the most recent error is a rejection for the current step
+    rejection_marker = f"User rejected write to"
+    if state.errors and rejection_marker in state.errors[-1]:
+        return "observe"
+    return "act"
+
+
+# ---------------------------------------------------------------------------
 # Graph builder
 # ---------------------------------------------------------------------------
 
 
-def build_graph(llm: BaseChatModel, registry: ToolRegistry | None = None) -> StateGraph:
+def build_graph(llm: BaseChatModel, registry: ToolRegistry | None = None, checkpointer=None) -> StateGraph:
     """
     Construct and compile the Nexora Phase 2 agent graph.
 
     registry defaults to ToolRegistry.default() (all 7 core tools).
     Pass a custom registry in tests to inject mock tools.
+
+    Graph topology (Phase 2 + Human-in-the-loop):
+        START → plan → think → approve → act → observe → route
+                          ↑_________________________________|
+                                                          → finalise → END
+                                                          → plan (replan)
+                                                          → __end__ (failed)
+
+    approve uses LangGraph interrupt() to pause before any write_file call
+    and wait for human confirmation.
     """
     if registry is None:
         registry = ToolRegistry.default()
@@ -380,6 +490,7 @@ def build_graph(llm: BaseChatModel, registry: ToolRegistry | None = None) -> Sta
 
     _plan = partial(planner_node, llm=llm)
     _think = partial(think_node, llm=llm)
+    _approve = partial(approve_node, llm=llm, executor=executor)
     _act = partial(act_node, llm=llm, executor=executor)
     _finalise = partial(finalise_node, llm=llm)
 
@@ -387,15 +498,17 @@ def build_graph(llm: BaseChatModel, registry: ToolRegistry | None = None) -> Sta
 
     graph.add_node("plan", _plan)
     graph.add_node("think", _think)
+    graph.add_node("approve", _approve)
     graph.add_node("act", _act)
     graph.add_node("observe", observe_node)
     graph.add_node("finalise", _finalise)
 
     graph.add_edge(START, "plan")
     graph.add_conditional_edges("plan", route_after_plan)
-    graph.add_edge("think", "act")
+    graph.add_edge("think", "approve")
+    graph.add_conditional_edges("approve", route_after_approve)
     graph.add_edge("act", "observe")
     graph.add_conditional_edges("observe", route)
     graph.add_edge("finalise", END)
 
-    return graph.compile()
+    return graph.compile(checkpointer=checkpointer)

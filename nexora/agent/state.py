@@ -109,6 +109,14 @@ class AgentState(BaseModel):
     status: AgentStatus = Field(default=AgentStatus.PENDING)
     result: str | None = Field(default=None, description="Final answer / output of the agent.")
 
+    # --- Human-in-the-loop ---
+    # Set by approve_node when a write_file is pending user confirmation.
+    # Cleared after the action is executed.
+    pending_approval: dict | None = Field(
+        default=None,
+        description="Details of a write_file action awaiting human approval.",
+    )
+
     # --- Replan control ---
     replan_count: int = Field(default=0, description="How many times the agent has replanned.")
     max_replans: int = Field(default=3, description="Hard limit on replanning iterations.")
