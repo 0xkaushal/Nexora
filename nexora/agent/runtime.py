@@ -480,7 +480,12 @@ def route_after_approve(state: AgentState) -> Literal["act", "observe"]:
 # ---------------------------------------------------------------------------
 
 
-def build_graph(llm: BaseChatModel, registry: ToolRegistry | None = None, checkpointer=None) -> StateGraph:
+def build_graph(
+    llm: BaseChatModel,
+    registry: ToolRegistry | None = None,
+    checkpointer=None,
+    environment=None,
+) -> StateGraph:
     """
     Construct and compile the Nexora Phase 2 agent graph.
 
@@ -500,7 +505,7 @@ def build_graph(llm: BaseChatModel, registry: ToolRegistry | None = None, checkp
     if registry is None:
         registry = ToolRegistry.default()
 
-    executor = ToolExecutor(registry)
+    executor = ToolExecutor(registry, environment=environment)
 
     _plan = partial(planner_node, llm=llm)
     _think = partial(think_node, llm=llm)

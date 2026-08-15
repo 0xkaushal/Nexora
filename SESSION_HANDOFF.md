@@ -13,11 +13,133 @@ Full design spec: `AGENTS.md`
 |---|---|---|
 | Phase 1 | Basic Agent Runtime | Done |
 | Phase 2 | Tool Runtime | Done |
-| Phase 3 | Environment (Docker sandbox) | Not started |
+| Phase 3 | Environment (Docker sandbox) | Done |
 | Phase 4 | Episode / Trace System | Not started |
 | Phase 5 | Evaluator | Not started |
 | Phase 6 | Reward | Not started |
 | Phase 7+ | Learning Engine, Memory, Skills... | Not started |
+
+---
+
+## Repository Structure
+
+```
+Nexora/
+  AGENTS.md                     # Full project spec (31 sections)
+  SESSION_HANDOFF.md            # This file
+  issues.md                     # Known issues and fixes log
+  pyproject.toml                # Python package config, dependencies
+  .env.example                  # Environment variable template
+
+  nexora/
+    main.py                     # CLI entry point — supports --repo flag
+    agent/
+      state.py                  # AgentState + all supporting types
+      planner.py                # Planner node — task → structured plan
+      llm.py                    # LLM factory (OpenAI / OpenRouter)
+      runtime.py                # LangGraph graph definition
+    tools/
+      base.py                   # BaseTool abstract interface + ToolEvent
+      implementations.py        # 7 core tools (env-aware for Phase 3)
+      registry.py               # ToolRegistry
+      executor.py               # ToolExecutor — injects Environment if present
+    environment/                # Phase 3 — Docker sandbox
+      base.py                   # Environment abstract interface
+      docker.py                 # DockerEnvironment implementation
+      repository.py             # Repository loader (local path mount)
+      sandbox.py                # Command allowlist + safety rules
+
+  tests/
+    test_state.py               # 11 tests — AgentState schema
+    test_planner.py             # 4 tests  — Planner node (mocked LLM)
+    test_llm.py                 # 5 tests  — LLM factory config
+    test_tools.py               # 18 tests — tools, registry, executor
+    test_environment.py         # 20 tests — repository, sandbox, docker (mocked)
+```
+
+**Total: 58 tests, all passing.**
+
+---
+
+## Phase 3 — Environment
+
+### Architecture
+
+```
+Agent Runtime
+    ↓
+ToolExecutor (injects Environment)
+    ↓
+Environment interface
+    ↓
+DockerEnvironment
+    ↓
+Docker container (repo mounted at /workspace/<name>)
+```
+
+### Key components
+
+| File | Responsibility |
+|---|---|
+| `base.py` | `Environment` ABC — `start`, `stop`, `run_command`, `read_file`, `write_file` |
+| `docker.py` | `DockerEnvironment` — spins up `python:3.11-slim` container with repo mounted |
+| `repository.py` | `Repository` — validates and wraps a local directory for mounting |
+| `sandbox.py` | `Sandbox` — blocked patterns + allowlist, raises `SandboxViolation` |
+
+### Environment-aware tools
+
+`read_file`, `write_file`, `run_command`, `run_tests` all accept an optional
+`_environment` argument. When present, execution is delegated to the container.
+When absent, they fall back to host execution (used in tests).
+
+### Container configuration
+
+- Image: `python:3.11-slim`
+- Memory: 512MB
+- CPU: 50% of one core
+- Network: `none` (no internet access by default)
+- Capabilities: all dropped (`cap_drop=ALL`)
+- Security: `no-new-privileges:true`
+
+---
+
+## How to Run
+
+```bash
+# Without Docker (host execution — same as Phase 1/2)
+python -m nexora.main "Run the tests and fix any failures"
+
+# With Docker sandbox (Phase 3)
+python -m nexora.main --repo /path/to/project "Run the tests and fix any failures"
+
+# Run tests
+.venv/bin/pytest tests/ -v
+```
+
+---
+
+## Known Issues
+
+See `issues.md` for the full log. Key items:
+
+- Phase 3 `write_file` inside Docker uses base64 encoding for safe content transfer.
+  This may fail for very large files. A proper archive-based transfer is planned.
+- No episode recording yet — runs are not persisted after completion (Phase 4).
+- No tracing yet — tool events exist on state but are not emitted externally (Phase 4).
+
+---
+
+## Next Step: Phase 4 — Episode / Trace System
+
+Every run must produce a structured, immutable `Episode` saved to PostgreSQL.
+
+What needs to be built:
+1. `Episode` schema — task, plan, actions, tool_events, errors, result, timestamps
+2. PostgreSQL setup — schema migrations
+3. `EpisodeRecorder` — writes episode at end of each run
+4. Basic tracing — emit `tool.executed` events observable outside the process
+5. Wire into `finalise_node` — save episode after every run completes
+
 
 ---
 

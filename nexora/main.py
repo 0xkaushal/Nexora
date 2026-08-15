@@ -67,7 +67,7 @@ def _print_final(final_state: object) -> None:
             console.print(f"  [red]• {err}[/red]")
 
 
-def run(task: str) -> None:
+def run(task: str, repo_path: str | None = None) -> None:
     from langgraph.checkpoint.memory import MemorySaver
     from langgraph.types import Command
 
@@ -78,55 +78,60 @@ def run(task: str) -> None:
     console.print(Rule("[bold blue]Nexora Agent[/bold blue]"))
     console.print(Panel(f"[bold]{task}[/bold]", title="Task", border_style="blue"))
 
-    llm = build_llm()
-    checkpointer = MemorySaver()
-    graph = build_graph(llm, checkpointer=checkpointer)
+    # --- Phase 3: set up Docker environment if --repo provided ---
+    environment = None
+    if repo_path:
+        from nexora.environment import DockerEnvironment, Repository
+        repo = Repository(repo_path)
+        environment = DockerEnvironment(repo)
+        console.print(f"[dim]Starting Docker sandbox for: {repo.mount_path}[/dim]")
+        environment.start()
+        console.print(f"[green]Sandbox ready.[/green] Container: {environment.container_name}\n")
 
-    # Each run gets a unique thread so the checkpointer keeps state between
-    # interrupt → resume cycles.
-    thread_id = str(uuid.uuid4())
-    config = {"configurable": {"thread_id": thread_id}}
+    try:
+        llm = build_llm()
+        checkpointer = MemorySaver()
+        graph = build_graph(llm, checkpointer=checkpointer, environment=environment)
 
-    initial_state = AgentState(task=task)
+        thread_id = str(uuid.uuid4())
+        config = {"configurable": {"thread_id": thread_id}}
+        initial_state = AgentState(task=task)
 
-    console.print("\n[dim]Running agent...[/dim]\n")
+        console.print("\n[dim]Running agent...[/dim]\n")
 
-    # --- Run loop: handles interrupts for human approval ---
-    result = graph.invoke(initial_state, config=config)  # type: ignore[arg-type]
+        result = graph.invoke(initial_state, config=config)  # type: ignore[arg-type]
 
-    while True:
-        # Check if we are interrupted (LangGraph surfaces this via __interrupt__)
-        interrupts = result.get("__interrupt__", [])
-        if not interrupts:
-            break
+        while True:
+            interrupts = result.get("__interrupt__", [])
+            if not interrupts:
+                break
 
-        # There is a pending interrupt — show it to the user
-        interrupt_data = interrupts[0].value  # dict with message, path, content_length
+            interrupt_data = interrupts[0].value
+            console.print(Rule("[bold yellow]Approval Required[/bold yellow]"))
+            console.print(Panel(
+                interrupt_data.get("message", "Agent wants to write a file."),
+                title="[yellow]Write File Request[/yellow]",
+                border_style="yellow",
+            ))
 
-        console.print(Rule("[bold yellow]Approval Required[/bold yellow]"))
-        console.print(Panel(
-            interrupt_data.get("message", "Agent wants to write a file."),
-            title="[yellow]Write File Request[/yellow]",
-            border_style="yellow",
-        ))
+            approved = Confirm.ask("[bold]Approve this file write?[/bold]")
+            decision = "yes" if approved else "no"
 
-        approved = Confirm.ask("[bold]Approve this file write?[/bold]")
-        decision = "yes" if approved else "no"
+            if not approved:
+                console.print("[red]Rejected. Agent will replan.[/red]\n")
+            else:
+                console.print("[green]Approved. Continuing...[/green]\n")
 
-        if not approved:
-            console.print("[red]Rejected. Agent will replan.[/red]\n")
-        else:
-            console.print("[green]Approved. Continuing...[/green]\n")
+            result = graph.invoke(Command(resume=decision), config=config)
 
-        # Resume the graph with the user's decision
-        result = graph.invoke(
-            Command(resume=decision),
-            config=config,
-        )
+        final_state = AgentState.model_validate(result)
+        _print_final(final_state)
 
-    # --- Done: deserialise and print ---
-    final_state = AgentState.model_validate(result)
-    _print_final(final_state)
+    finally:
+        if environment is not None:
+            console.print("\n[dim]Stopping Docker sandbox...[/dim]")
+            environment.stop()
+            console.print("[green]Sandbox stopped.[/green]")
 
 
 def main() -> None:
@@ -146,6 +151,12 @@ def main() -> None:
         dest="task_flag",
         help="Task description (flag form)",
     )
+    parser.add_argument(
+        "--repo",
+        dest="repo",
+        default=None,
+        help="Path to a local repository to mount in the Docker sandbox.",
+    )
 
     args = parser.parse_args()
     task = args.task or args.task_flag
@@ -154,7 +165,7 @@ def main() -> None:
         parser.print_help()
         sys.exit(1)
 
-    run(task)
+    run(task, repo_path=args.repo)
 
 
 if __name__ == "__main__":

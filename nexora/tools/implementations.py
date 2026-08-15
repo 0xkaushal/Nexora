@@ -19,10 +19,14 @@ import os
 import subprocess
 import re
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from pydantic import BaseModel, Field
 
 from nexora.tools.base import BaseTool, Permission
+
+if TYPE_CHECKING:
+    from nexora.environment.base import Environment
 
 # ---------------------------------------------------------------------------
 # Safety: cap output so the LLM context doesn't overflow
@@ -56,7 +60,17 @@ class ReadFileTool(BaseTool):
         start_line: int = Field(default=1, description="First line to read (1-indexed).")
         end_line: int | None = Field(default=None, description="Last line to read (inclusive). None = read to end.")
 
-    def _run(self, input: InputSchema) -> str:  # type: ignore[override]
+    def _run(self, input: InputSchema, _environment: "Environment | None" = None) -> str:  # type: ignore[override]
+        # Delegate to environment if available (Phase 3 Docker sandbox)
+        if _environment is not None:
+            raw = _environment.read_file(input.path)
+            lines = raw.splitlines()
+            start = max(0, input.start_line - 1)
+            end = input.end_line if input.end_line is not None else len(lines)
+            selected = lines[start:end]
+            numbered = "\n".join(f"{start + i + 1}: {line}" for i, line in enumerate(selected))
+            return _truncate(numbered)
+
         p = Path(input.path)
         if not p.exists():
             raise FileNotFoundError(f"File not found: {input.path}")
@@ -90,7 +104,12 @@ class WriteFileTool(BaseTool):
         path: str = Field(..., description="Path to write to.")
         content: str = Field(..., description="Content to write.")
 
-    def _run(self, input: InputSchema) -> str:  # type: ignore[override]
+    def _run(self, input: InputSchema, _environment: "Environment | None" = None) -> str:  # type: ignore[override]
+        # Delegate to environment if available (Phase 3 Docker sandbox)
+        if _environment is not None:
+            _environment.write_file(input.path, input.content)
+            return f"Written {len(input.content)} characters to {input.path}"
+
         p = Path(input.path)
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(input.content, encoding="utf-8")
@@ -125,7 +144,15 @@ class RunCommandTool(BaseTool):
             le=60.0,
         )
 
-    def _run(self, input: InputSchema) -> str:  # type: ignore[override]
+    def _run(self, input: InputSchema, _environment: "Environment | None" = None) -> str:  # type: ignore[override]
+        # Delegate to environment if available (Phase 3 Docker sandbox)
+        if _environment is not None:
+            result = _environment.run_command(
+                input.command,
+                timeout=input.timeout,
+            )
+            return _truncate(result.combined_output)
+
         cwd = input.working_dir or os.getcwd()
         result = subprocess.run(
             input.command,
@@ -225,7 +252,13 @@ class RunTestsTool(BaseTool):
             description="Extra pytest arguments, e.g. '-v -x --tb=short'.",
         )
 
-    def _run(self, input: InputSchema) -> str:  # type: ignore[override]
+    def _run(self, input: InputSchema, _environment: "Environment | None" = None) -> str:  # type: ignore[override]
+        # Delegate to environment if available (Phase 3 Docker sandbox)
+        if _environment is not None:
+            cmd = f"python -m pytest {input.path} {input.extra_args}"
+            result = _environment.run_command(cmd, timeout=self.timeout_seconds)
+            return _truncate(result.combined_output)
+
         cwd = input.working_dir or os.getcwd()
         cmd = f"python -m pytest {input.path} {input.extra_args}"
         result = subprocess.run(
