@@ -26,4 +26,7 @@ Usage:
     await agent.run()
 """
 
+from nexora.voice.processors import NexoraLangGraphProcessor
+
 __version__ = "0.1.0"
+__all__ = ["NexoraLangGraphProcessor"]
